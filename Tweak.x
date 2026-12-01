@@ -38,7 +38,8 @@ static NSString * const kYCYLockNameKey = @"YCYUnlock.lastLockName";
 static NSString * const kYCYHelloKey = @"YCYUnlock.helloHex";
 static NSString * const kYCYHelloCharKey = @"YCYUnlock.helloChar";
 static NSString * const kYCYBtStateKey = @"YCYUnlock.btState";
-static NSString * const kYCYVersion = @"2.1.0";
+static NSString * const kYCYFalunOnKey = @"YCYUnlock.falun.on";
+static NSString * const kYCYVersion = @"2.2.0";
 
 static const NSInteger kYCYHandshakeWrites = 5;
 static const NSTimeInterval kYCYHandshakeSeconds = 8.0;
@@ -55,6 +56,7 @@ static NSMutableArray<NSString *> *bleLogs;
 static NSLock *bleLogLock;
 
 static BOOL monitorEnabled = YES;
+static BOOL gFalunOn = NO;          // 时间法轮：指定抽到的选项
 static BOOL gIgnoreHookWrite = NO;
 static BOOL gUnlockInFlight = NO;
 static BOOL gCanonicalFrozen = NO;
@@ -181,6 +183,7 @@ static void YCYInitState(void) {
         gJSWorkQueue = dispatch_queue_create("com.ycy.unlock.jswork",
                                              dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
         YCYLoadRecords();
+        gFalunOn = [[NSUserDefaults standardUserDefaults] boolForKey:kYCYFalunOnKey];
         NSLog(@"[YCYUnlock] State initialized v%@ frozen=%d records=%lu",
               kYCYVersion, gCanonicalFrozen, (unsigned long)canonicalWrites.count);
     });
@@ -1987,13 +1990,299 @@ static void YCYLogScriptNeedle(NSString *script, NSString *needle) {
     YCYLog(@"JS 源码命中 %@ …%@…", needle, snip);
 }
 
+#pragma mark - 时间法轮（指定抽到的选项）
+
+/*
+ * 「时间法轮」= /page/fal/fal?id=xxx（page/fal/fal.vue，webpack 模块 8b35 / 模板 45ae）。
+ * 三级：vips.fl.type 1/2/3，每级 3~5 个扇区。
+ *
+ * 原始 _play()：
+ *     var t = this.fls.length;
+ *     var a = e(0, t - 1);                       // 随机扇区
+ *     this.fl = this.fls[a];                     // 卡片显示 + 上报的结果
+ *     var o = 360 / t * a + e(4, this.deg - 4);
+ *     this.angle = 3600 - o + 90;                // 指针停位
+ *     // 5 秒后
+ *     this.$http.post("play/fl", { id, fl: this.fl });
+ *
+ * 也就是说：转到哪一格、时间加还是减，全是客户端自己挑完再上报的，
+ * 服务端按上报的 fl.code 结算。所以只要把 a 换成指定下标，
+ * 停位（3600 - o + 90 同一公式）与上报（fl.code）就一起变成指定的那一格。
+ *
+ * 本模块：
+ *   1) 在每个 service JSContext 注入 tools/falun.js（幂等），它每 700ms 扫一次
+ *      getCurrentPages()，找到带 fls 的法轮页实例后接管 _play；
+ *   2) 接管后的 _play：先 uni.showActionSheet 列出「随机（原版）+ 各扇区标题」，
+ *      选完再按原生公式转到该格，5 秒后照常 post play/fl；
+ *   3) 悬浮窗菜单两项：「时间法轮：指定结果（开/关）」持久化到 NSUserDefaults，
+ *      「现在选这一把」不点 App 按钮也能直接弹选择条。
+ *
+ * 不动服务端、不改包体；重建页面 / 重进 App 都会自动重新接管。
+ */
+
+// @@FALUN_JS_BEGIN@@
+static NSString * const kYCYJSFalunInstall =
+    @"/*\n"
+    @" * YCYUnlock — 时间法轮「指定抽到的选项」\n"
+    @" *\n"
+    @" * 目标页面：/page/fal/fal?id=xxx （page/fal/fal.vue，webpack 模块 8b35）\n"
+    @" * 原始逻辑（_play）：\n"
+    @" *     var t = this.fls.length;\n"
+    @" *     var a = e(0, t - 1);            // 随机扇区\n"
+    @" *     this.fl = this.fls[a];          // 显示 + 上报的结果\n"
+    @" *     var o = 360 / t * a + e(4, this.deg - 4);\n"
+    @" *     this.angle = 3600 - o + 90;     // 指针停位\n"
+    @" *     ... 5s 后 $http.post(\"play/fl\", {id, fl}) // 把「转到哪」交给服务端结算\n"
+    @" * 结论：转到哪一格完全由客户端决定，服务端按上报的 fl.code 结算。\n"
+    @" *\n"
+    @" * 本脚本把 _play 接管为「先弹选项 → 再按选中的扇区转」，\n"
+    @" * 停位公式与原生完全一致（3600 - o + 90），所以指针位置、结果卡片和服务端结算三者对齐。\n"
+    @" *\n"
+    @" * 依赖：uni.showActionSheet / getCurrentPages（uni-app service 层全局）。\n"
+    @" * 幂等 / 可重复注入：重复执行只会重建 F.* 句柄，vm 上的接管不会被重复包裹。\n"
+    @" * 返回值：fal:ready（已定义 + 定时器已挂）/ fal:defs-only（宿主还没有 setInterval，等下次注入）\n"
+    @" */\n"
+    @"(function (g) {\n"
+    @"  try {\n"
+    @"    var F = (g.__ycy_fal = g.__ycy_fal || {});\n"
+    @"    if (typeof F.on !== 'boolean') F.on = !!F.on;\n"
+    @"    if (typeof F.patched !== 'number') F.patched = 0;\n"
+    @"\n"
+    @"    function rnd(n, i) { return parseInt(Math.random() * (i - n + 1) + n); }\n"
+    @"\n"
+    @"    // 找到法轮页的组件实例：有 fls 数组 + $http.post 的那一页。\n"
+    @"    function findVM() {\n"
+    @"      try {\n"
+    @"        var pg = (typeof getCurrentPages === 'function') ? getCurrentPages() : [];\n"
+    @"        for (var i = pg.length - 1; i >= 0; i--) {\n"
+    @"          var vm = pg[i] && (pg[i].$vm || pg[i]);\n"
+    @"          if (vm && vm.fls && vm.fls.length && vm.$http &&\n"
+    @"              typeof vm.$http.post === 'function') return vm;\n"
+    @"        }\n"
+    @"      } catch (e) {}\n"
+    @"      return null;\n"
+    @"    }\n"
+    @"\n"
+    @"    // 与原生 _play 同公式；idx 为空/越界时退回随机。\n"
+    @"    function spin(vm, idx) {\n"
+    @"      try { vm.angle = 0; } catch (e) {}\n"
+    @"      setTimeout(function () {\n"
+    @"        var t = 1, a = 0;\n"
+    @"        try {\n"
+    @"          t = (vm.fls && vm.fls.length) || 1;\n"
+    @"          a = (typeof idx === 'number' && idx >= 0 && idx < t) ? idx : rnd(0, t - 1);\n"
+    @"          vm.fl = vm.fls[a];\n"
+    @"          var deg = (vm.deg && vm.deg > 8) ? vm.deg : (360 / t);\n"
+    @"          var jitter = rnd(4, Math.max(5, Math.round(deg - 4)));\n"
+    @"          var o = 360 / t * a + jitter;\n"
+    @"          vm.angle = 3600 - o + 90;\n"
+    @"          vm.isRotate = true;\n"
+    @"        } catch (e) { return; }\n"
+    @"        setTimeout(function () {\n"
+    @"          try { vm.isRotate = false; vm.show = true; } catch (e) {}\n"
+    @"          try {\n"
+    @"            var p = vm.$http.post('play/fl', { id: (vm.r && vm.r.id), fl: vm.fl });\n"
+    @"            if (p && typeof p.then === 'function') {\n"
+    @"              p.then(function () { try { vm._init_data(); } catch (e) {} });\n"
+    @"            }\n"
+    @"          } catch (e) {}\n"
+    @"        }, 5000);\n"
+    @"      }, 100);\n"
+    @"    }\n"
+    @"\n"
+    @"    function pickNow(vm) {\n"
+    @"      vm = vm || findVM();\n"
+    @"      if (!vm) return 'fal:no-page';\n"
+    @"      wrap(vm);\n"
+    @"      if (vm.__ycy_fal_busy) return 'fal:busy';\n"
+    @"      var list = ['随机（原版）'];\n"
+    @"      var i;\n"
+    @"      for (i = 0; i < vm.fls.length; i++) list.push(String(vm.fls[i].title));\n"
+    @"      try {\n"
+    @"        vm.__ycy_fal_busy = 1;\n"
+    @"        uni.showActionSheet({\n"
+    @"          itemList: list,\n"
+    @"          success: function (res) {\n"
+    @"            vm.__ycy_fal_busy = 0;\n"
+    @"            var idx = (res && typeof res.tapIndex === 'number') ? res.tapIndex - 1 : -1;\n"
+    @"            F.lastPick = idx;\n"
+    @"            spin(vm, idx);\n"
+    @"          },\n"
+    @"          fail: function () { vm.__ycy_fal_busy = 0; F.lastPick = null; }\n"
+    @"        });\n"
+    @"      } catch (e) { vm.__ycy_fal_busy = 0; return 'fal:sheet-err:' + e; }\n"
+    @"      return 'fal:pick';\n"
+    @"    }\n"
+    @"\n"
+    @"    function wrap(vm) {\n"
+    @"      if (!vm || vm.__ycy_fal_wrap) return vm;\n"
+    @"      var orig = vm._play;\n"
+    @"      vm.__ycy_fal_wrap = 1;\n"
+    @"      vm._play = function () {\n"
+    @"        if (F.on) {\n"
+    @"          try { if (this && this.isRotate) return; } catch (e) {}\n"
+    @"          pickNow(this);\n"
+    @"          return;\n"
+    @"        }\n"
+    @"        if (typeof orig === 'function') return orig.apply(this, arguments);\n"
+    @"      };\n"
+    @"      F.patched = (F.patched || 0) + 1;\n"
+    @"      return vm;\n"
+    @"    }\n"
+    @"\n"
+    @"    function tick() {\n"
+    @"      if (!F.on) return;\n"
+    @"      var vm = findVM();\n"
+    @"      if (vm) wrap(vm);\n"
+    @"    }\n"
+    @"\n"
+    @"    F.find = findVM;\n"
+    @"    F.wrap = wrap;\n"
+    @"    F.tick = tick;\n"
+    @"    F.pickNow = pickNow;\n"
+    @"    F.spin = spin;\n"
+    @"    F.set = function (on) {\n"
+    @"      F.on = !!on;\n"
+    @"      if (F.on) tick();\n"
+    @"      return 'fal:on=' + (F.on ? 1 : 0);\n"
+    @"    };\n"
+    @"\n"
+    @"    if (!F.watch) {\n"
+    @"      try { setInterval(F.tick, 700); F.watch = 1; } catch (e) {}\n"
+    @"    }\n"
+    @"    try { F.tick(); } catch (e) {}\n"
+    @"    return F.watch ? 'fal:ready' : 'fal:defs-only';\n"
+    @"  } catch (e) {\n"
+    @"    return 'fal:err:' + e;\n"
+    @"  }\n"
+    @"})(this)\n";
+// @@FALUN_JS_END@@
+
+static NSString * const kYCYJSFalunSetOnTpl =
+    @"(function(g){try{var F=g.__ycy_fal;"
+    "if(!F)return 'fal:noinst';"
+    "F.on=__ON__;if(F.on&&F.tick)F.tick();"
+    "return 'fal:on='+(F.on?1:0);"
+    "}catch(e){return 'fal:err:'+e;}})(this)";
+
+static NSString * const kYCYJSFalunPickNow =
+    @"(function(g){try{var F=g.__ycy_fal;"
+    "if(!F)return 'fal:noinst';"
+    "return F.pickNow();"
+    "}catch(e){return 'fal:err:'+e;}})(this)";
+
+static NSString *YCYJSFalunSetOnScript(BOOL on) {
+    return [kYCYJSFalunSetOnTpl stringByReplacingOccurrencesOfString:@"__ON__"
+                                                          withString:(on ? @"true" : @"false")];
+}
+
+// 每个 JSContext 只认一次「补丁就绪」；'fal:defs-only' 表示宿主还没 setInterval
+// （uni 的 service 上下文是分步建起来的），下次 evaluateScript 时会再试。
+static char kYCYFalunReadyKey;
+
+// 幂等：已就绪的 context 直接返回；注入失败不影响开锁链路。
+static void YCYFalunInstall(JSContext *ctx) {
+    if (!ctx) return;
+    if ([objc_getAssociatedObject(ctx, &kYCYFalunReadyKey) boolValue]) return;
+    BOOL old = YCYIsInJSProbe();
+    YCYSetInJSProbe(YES);
+    @try {
+        JSValue *v = [ctx evaluateScript:kYCYJSFalunInstall];
+        NSString *s = v.isString ? v.toString : @"?";
+        YCYLog(@"falun install=%@", s);
+        if ([s hasPrefix:@"fal:ready"]) {
+            objc_setAssociatedObject(ctx, &kYCYFalunReadyKey, @YES,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [ctx evaluateScript:YCYJSFalunSetOnScript(gFalunOn)];
+        }
+    } @catch (NSException *ex) {
+        YCYLog(@"falun install 异常: %@", ex.reason);
+    }
+    YCYSetInJSProbe(old);
+}
+
+static void YCYFalunSetOn(BOOL on) {
+    gFalunOn = on;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setBool:on forKey:kYCYFalunOnKey];
+    [ud synchronize];
+
+    NSArray *ctxs;
+    @synchronized (jsContexts) {
+        ctxs = [[jsContexts allObjects] copy];
+    }
+    BOOL old = YCYIsInJSProbe();
+    YCYSetInJSProbe(YES);
+    for (JSContext *ctx in ctxs) {
+        @try {
+            [ctx evaluateScript:kYCYJSFalunInstall];       // 幂等，老 context 也补上
+            JSValue *v = [ctx evaluateScript:YCYJSFalunSetOnScript(on)];
+            YCYLog(@"falun set=%@", v.isString ? v.toString : @"?");
+        } @catch (NSException *ex) {
+            YCYLog(@"falun set 异常: %@", ex.reason);
+        }
+    }
+    YCYSetInJSProbe(old);
+
+    YCYShowToast(on ? @"时间法轮：已开启\n点「开始」会先让你选结果"
+                    : @"时间法轮：已关闭（恢复原版随机）");
+}
+
+static BOOL YCYFalunPickNow(void) {
+    NSArray *ctxs;
+    @synchronized (jsContexts) {
+        ctxs = [[jsContexts allObjects] copy];
+    }
+    if (ctxs.count == 0) {
+        YCYShowToast(@"没有 JSContext\n请先打开「时间法轮」页");
+        return NO;
+    }
+    BOOL shown = NO;
+    BOOL old = YCYIsInJSProbe();
+    YCYSetInJSProbe(YES);
+    for (JSContext *ctx in ctxs) {
+        @try {
+            if (!gFalunOn) {                               // 直接选 = 顺手把开关打开
+                gFalunOn = YES;
+                [[NSUserDefaults standardUserDefaults] setBool:YES forKey:kYCYFalunOnKey];
+                [ctx evaluateScript:kYCYJSFalunInstall];
+                [ctx evaluateScript:YCYJSFalunSetOnScript(YES)];
+            }
+            JSValue *v = [ctx evaluateScript:kYCYJSFalunPickNow];
+            NSString *s = v.isString ? v.toString : @"nil";
+            YCYLog(@"falun pick=%@", s);
+            if ([s isEqualToString:@"fal:pick"]) shown = YES;
+            else if ([s hasPrefix:@"fal:sheet-err"]) {
+                YCYShowToast([NSString stringWithFormat:@"选择条弹不出：%@", s]);
+            }
+        } @catch (NSException *ex) {
+            YCYLog(@"falun pick 异常: %@", ex.reason);
+        }
+    }
+    YCYSetInJSProbe(old);
+    if (!shown) YCYShowToast(@"没找到时间法轮页\n请先进入「时间法轮」再点这里");
+    return shown;
+}
+
 static void YCYInstallJSTrap(JSContext *ctx) {
     if (!ctx) return;
     YCYInitState();
     NSNumber *key = @((uintptr_t)(__bridge void *)ctx);
+    BOOL firstTime = NO;
     @synchronized (gJSContextTraps) {
-        if ([gJSContextTraps containsObject:key]) return;
-        [gJSContextTraps addObject:key];
+        if ([gJSContextTraps containsObject:key]) {
+            firstTime = NO;
+        } else {
+            [gJSContextTraps addObject:key];
+            firstTime = YES;
+        }
+    }
+    if (!firstTime) {
+        // 这个 context 已经装过 trap。uni 的 service 上下文是分步建起来的
+        // （先有 JSContext，后有 setInterval/getCurrentPages），所以每次 eval 都再试一次
+        // 法轮补丁；就绪之后 YCYFalunInstall 会直接返回，不产生额外开销。
+        YCYFalunInstall(ctx);
+        return;
     }
     @synchronized (jsContexts) {
         [jsContexts addObject:ctx];
@@ -2006,6 +2295,7 @@ static void YCYInstallJSTrap(JSContext *ctx) {
     } @catch (NSException *ex) {
         YCYLog(@"JS trap 异常: %@", ex.reason);
     }
+    YCYFalunInstall(ctx);          // 时间法轮补丁（自带 try/catch，注入失败不影响开锁链路）
     YCYSetInJSProbe(old);
 }
 
@@ -3468,6 +3758,20 @@ static void YCYShowMenu(UIButton *sender) {
                                             handler:^(UIAlertAction *a) {
                                                 (void)a;
                                                 YCYRevealSyncOnce();
+                                            }]];
+    [menu addAction:[UIAlertAction actionWithTitle:(gFalunOn
+                                                    ? @"时间法轮：指定结果（已开启）"
+                                                    : @"时间法轮：指定结果（关闭）")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+                                                (void)a;
+                                                YCYFalunSetOn(!gFalunOn);
+                                            }]];
+    [menu addAction:[UIAlertAction actionWithTitle:@"时间法轮：现在选这一把"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+                                                (void)a;
+                                                YCYFalunPickNow();
                                             }]];
     [menu addAction:[UIAlertAction actionWithTitle:@"查看已记录指令"
                                               style:UIAlertActionStyleDefault
