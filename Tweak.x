@@ -40,7 +40,8 @@ static NSString * const kYCYHelloCharKey = @"YCYUnlock.helloChar";
 static NSString * const kYCYBtStateKey = @"YCYUnlock.btState";
 static NSString * const kYCYFalunOnKey = @"YCYUnlock.falun.on";
 static NSString * const kYCYKapOnKey = @"YCYUnlock.kap.on";
-static NSString * const kYCYVersion = @"2.3.0";
+static NSString * const kYCYDiceOnKey = @"YCYUnlock.dice.on";
+static NSString * const kYCYVersion = @"2.4.0";
 
 static const NSInteger kYCYHandshakeWrites = 5;
 static const NSTimeInterval kYCYHandshakeSeconds = 8.0;
@@ -59,6 +60,7 @@ static NSLock *bleLogLock;
 static BOOL monitorEnabled = YES;
 static BOOL gFalunOn = NO;          // 时间法轮：指定抽到的选项
 static BOOL gKapOn = NO;            // 幸运卡牌：选之前先看结果
+static BOOL gDiceOn = NO;           // 趣味骰子：必赢
 static BOOL gIgnoreHookWrite = NO;
 static BOOL gUnlockInFlight = NO;
 static BOOL gCanonicalFrozen = NO;
@@ -187,6 +189,7 @@ static void YCYInitState(void) {
         YCYLoadRecords();
         gFalunOn = [[NSUserDefaults standardUserDefaults] boolForKey:kYCYFalunOnKey];
         gKapOn = [[NSUserDefaults standardUserDefaults] boolForKey:kYCYKapOnKey];
+        gDiceOn = [[NSUserDefaults standardUserDefaults] boolForKey:kYCYDiceOnKey];
         NSLog(@"[YCYUnlock] State initialized v%@ frozen=%d records=%lu",
               kYCYVersion, gCanonicalFrozen, (unsigned long)canonicalWrites.count);
     });
@@ -2584,6 +2587,199 @@ static BOOL YCYKapShowNow(void) {
     return shown;
 }
 
+#pragma mark - 趣味骰子（必赢）
+
+/*
+ * 「趣味骰子」= /page/touz/touz?id=xxx（page/touz/touz.vue，webpack 模块 63b3 / 模板 1aa2）。
+ *
+ * 原始逻辑（_play 节选）：
+ *     this.codes = this.getRandomNums(2, 6);      // [我的点数, 小役的点数]，两值互不相同
+ *     var e = this.codes[1] - this.codes[0];      // 小役 - 我
+ *     if (e > 0) e *= 2;                          // 再摇一次还输 → 翻倍
+ *     this.times = this.tz_times * e;
+ *     this.$http.post("play/touz", { id, record_id, times });
+ *
+ * App 自己的规则文案：「每相差 1 点增减 times 秒；如果您的点数大于对面玩家，
+ * 则可以减(少)时间，反之则增(加)时间」。客户端只上报 times，服务端不会重摇骰子。
+ *
+ * 所以本模块只接管 getRandomNums：让「我」永远比「小役」大 1 点（times 为负 = 减时间 = 赢）；
+ * 小役摇到 6 点时我最多也只能是 6，这一把就是双方 6 点的平局（times = 0）。
+ * 动画、再摇一次、上报、翻倍判定全部沿用 App 原逻辑，不另写一套。
+ */
+
+// @@DICE_JS_BEGIN@@
+static NSString * const kYCYJSDiceInstall =
+    @"/*\n"
+    @" * YCYUnlock — 趣味骰子「必赢（除双方都 6 点）」\n"
+    @" *\n"
+    @" * 目标页面：/page/touz/touz?id=xxx （page/touz/touz.vue，webpack 模块 63b3 / 模板 1aa2）\n"
+    @" *\n"
+    @" * 原始逻辑（_play，节选）：\n"
+    @" *     this.codes = this.getRandomNums(2, 6);          // [我的点数, 小役的点数]，两个值互不相同\n"
+    @" *     ...\n"
+    @" *     var e = this.codes[1] - this.codes[0];          // 小役 - 我\n"
+    @" *     if (e > 0) e *= 2;                              // 再摇一次还输 → 翻倍\n"
+    @" *     this.times = this.tz_times * e;\n"
+    @" *     this.$http.post(\"play/touz\", { id, record_id, times });\n"
+    @" *\n"
+    @" * 规则（App 自己的文案）：每相差 1 点增减 times 秒；\n"
+    @" *   「如果您的点数大于对面玩家，则可以减 (少)时间，反之则增 (加)时间」——\n"
+    @" *   而且客户端只上报 times，服务端不会重新摇骰子。\n"
+    @" *\n"
+    @" * 所以：把 codes 改成「我 > 小役」就必赢（times 为负 = 减时间）。\n"
+    @" *   对手 1..5 → 我 = 对手 + margin（默认 +1，稳赢且差距最小）\n"
+    @" *   对手 6    → 我只能也是 6（最大点数），times = 0，也就是你说的「双方都 6 点」的平局\n"
+    @" *\n"
+    @" * 返回：dice:ready / dice:defs-only（宿主还没 setTimeout，等下次注入）\n"
+    @" */\n"
+    @"(function (g) {\n"
+    @"  try {\n"
+    @"    var D = (g.__ycy_dice = g.__ycy_dice || {});\n"
+    @"    if (typeof D.on !== 'boolean') D.on = !!D.on;\n"
+    @"    if (typeof D.margin !== 'number') D.margin = 1;\n"
+    @"    if (typeof D.patched !== 'number') D.patched = 0;\n"
+    @"\n"
+    @"    function clampMargin(m, faces) {\n"
+    @"      m = Math.floor(Number(m) || 1);\n"
+    @"      if (m < 1) m = 1;\n"
+    @"      if (m > faces - 1) m = faces - 1;\n"
+    @"      return m;\n"
+    @"    }\n"
+    @"\n"
+    @"    // 返回 [我的点数, 小役的点数]；能赢就赢，赢不了（对面 6）就打平。\n"
+    @"    function roll(count, faces) {\n"
+    @"      faces = Number(faces) || 6;\n"
+    @"      var opp = 1 + Math.floor(Math.random() * faces);        // 对面 1..faces\n"
+    @"      var mine = opp + clampMargin(D.margin, faces);\n"
+    @"      if (mine > faces) mine = faces;                          // 对面 6 → 6，打平\n"
+    @"      D.last = { mine: mine, opp: opp, win: mine > opp, tie: mine === opp };\n"
+    @"      return [mine, opp];\n"
+    @"    }\n"
+    @"\n"
+    @"    function findVM() {\n"
+    @"      try {\n"
+    @"        var pg = (typeof getCurrentPages === 'function') ? getCurrentPages() : [];\n"
+    @"        for (var i = pg.length - 1; i >= 0; i--) {\n"
+    @"          var vm = pg[i] && (pg[i].$vm || pg[i]);\n"
+    @"          if (!vm) continue;\n"
+    @"          if (vm.codes && typeof vm._play === 'function' &&\n"
+    @"              typeof vm.getRandomNums === 'function' &&\n"
+    @"              vm.r && vm.r.vips && vm.r.vips.tz) return vm;\n"
+    @"        }\n"
+    @"      } catch (e) {}\n"
+    @"      return null;\n"
+    @"    }\n"
+    @"\n"
+    @"    function wrap(vm) {\n"
+    @"      if (!vm || vm.__ycy_dice_wrap) return vm;\n"
+    @"      var orig = vm.getRandomNums;\n"
+    @"      vm.__ycy_dice_wrap = 1;\n"
+    @"      vm.__ycy_dice_orig = orig;\n"
+    @"      vm.getRandomNums = function (count, faces) {\n"
+    @"        if (!D.on) return orig.apply(this, arguments);\n"
+    @"        try {\n"
+    @"          if (Number(count) !== 2) return orig.apply(this, arguments);\n"
+    @"          return roll(count, faces);\n"
+    @"        } catch (e) {\n"
+    @"          return orig.apply(this, arguments);\n"
+    @"        }\n"
+    @"      };\n"
+    @"      D.patched = (D.patched || 0) + 1;\n"
+    @"      return vm;\n"
+    @"    }\n"
+    @"\n"
+    @"    function tick() {\n"
+    @"      if (!D.on) return;\n"
+    @"      var vm = findVM();\n"
+    @"      if (vm) wrap(vm);\n"
+    @"    }\n"
+    @"\n"
+    @"    D.find = findVM;\n"
+    @"    D.wrap = wrap;\n"
+    @"    D.tick = tick;\n"
+    @"    D.roll = roll;\n"
+    @"    D.set = function (on) {\n"
+    @"      D.on = !!on;\n"
+    @"      if (D.on) tick();\n"
+    @"      return 'dice:on=' + (D.on ? 1 : 0) + ' margin=' + D.margin;\n"
+    @"    };\n"
+    @"    D.setMargin = function (m) {\n"
+    @"      D.margin = clampMargin(m, 6);\n"
+    @"      return 'dice:margin=' + D.margin;\n"
+    @"    };\n"
+    @"\n"
+    @"    if (!D.watch) {\n"
+    @"      try { setInterval(D.tick, 700); D.watch = 1; } catch (e) {}\n"
+    @"    }\n"
+    @"    try { D.tick(); } catch (e) {}\n"
+    @"    return D.watch ? 'dice:ready' : 'dice:defs-only';\n"
+    @"  } catch (e) {\n"
+    @"    return 'dice:err:' + e;\n"
+    @"  }\n"
+    @"})(this)\n";
+// @@DICE_JS_END@@
+
+static NSString * const kYCYJSDiceSetOnTpl =
+    @"(function(g){try{var D=g.__ycy_dice;"
+    "if(!D)return 'dice:noinst';"
+    "D.on=__ON__;if(D.on&&D.tick)D.tick();"
+    "return 'dice:on='+(D.on?1:0);"
+    "}catch(e){return 'dice:err:'+e;}})(this)";
+
+static NSString *YCYJSDiceSetOnScript(BOOL on) {
+    return [kYCYJSDiceSetOnTpl stringByReplacingOccurrencesOfString:@"__ON__"
+                                                         withString:(on ? @"true" : @"false")];
+}
+
+static char kYCYDiceReadyKey;
+
+static void YCYDiceInstall(JSContext *ctx) {
+    if (!ctx) return;
+    if ([objc_getAssociatedObject(ctx, &kYCYDiceReadyKey) boolValue]) return;
+    BOOL old = YCYIsInJSProbe();
+    YCYSetInJSProbe(YES);
+    @try {
+        JSValue *v = [ctx evaluateScript:kYCYJSDiceInstall];
+        NSString *s = v.isString ? v.toString : @"?";
+        YCYLog(@"dice install=%@", s);
+        if ([s hasPrefix:@"dice:ready"]) {
+            objc_setAssociatedObject(ctx, &kYCYDiceReadyKey, @YES,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [ctx evaluateScript:YCYJSDiceSetOnScript(gDiceOn)];
+        }
+    } @catch (NSException *ex) {
+        YCYLog(@"dice install 异常: %@", ex.reason);
+    }
+    YCYSetInJSProbe(old);
+}
+
+static void YCYDiceSetOn(BOOL on) {
+    gDiceOn = on;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setBool:on forKey:kYCYDiceOnKey];
+    [ud synchronize];
+
+    NSArray *ctxs;
+    @synchronized (jsContexts) {
+        ctxs = [[jsContexts allObjects] copy];
+    }
+    BOOL old = YCYIsInJSProbe();
+    YCYSetInJSProbe(YES);
+    for (JSContext *ctx in ctxs) {
+        @try {
+            [ctx evaluateScript:kYCYJSDiceInstall];
+            JSValue *v = [ctx evaluateScript:YCYJSDiceSetOnScript(on)];
+            YCYLog(@"dice set=%@", v.isString ? v.toString : @"?");
+        } @catch (NSException *ex) {
+            YCYLog(@"dice set 异常: %@", ex.reason);
+        }
+    }
+    YCYSetInJSProbe(old);
+
+    YCYShowToast(on ? @"趣味骰子：已开启\n每把都是你赢（小役 6 点时打平）"
+                    : @"趣味骰子：已关闭（恢复原版随机）");
+}
+
 static void YCYInstallJSTrap(JSContext *ctx) {
     if (!ctx) return;
     YCYInitState();
@@ -2603,6 +2799,7 @@ static void YCYInstallJSTrap(JSContext *ctx) {
         // 法轮补丁；就绪之后 YCYFalunInstall 会直接返回，不产生额外开销。
         YCYFalunInstall(ctx);
         YCYKapInstall(ctx);
+        YCYDiceInstall(ctx);
         return;
     }
     @synchronized (jsContexts) {
@@ -2618,6 +2815,7 @@ static void YCYInstallJSTrap(JSContext *ctx) {
     }
     YCYFalunInstall(ctx);          // 时间法轮补丁（自带 try/catch，注入失败不影响开锁链路）
     YCYKapInstall(ctx);            // 幸运卡牌补丁
+    YCYDiceInstall(ctx);           // 趣味骰子补丁
     YCYSetInJSProbe(old);
 }
 
@@ -4108,6 +4306,14 @@ static void YCYShowMenu(UIButton *sender) {
                                             handler:^(UIAlertAction *a) {
                                                 (void)a;
                                                 YCYKapShowNow();
+                                            }]];
+    [menu addAction:[UIAlertAction actionWithTitle:(gDiceOn
+                                                    ? @"趣味骰子：必赢（已开启）"
+                                                    : @"趣味骰子：必赢（关闭）")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+                                                (void)a;
+                                                YCYDiceSetOn(!gDiceOn);
                                             }]];
     [menu addAction:[UIAlertAction actionWithTitle:@"查看已记录指令"
                                               style:UIAlertActionStyleDefault
