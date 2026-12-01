@@ -64,6 +64,9 @@ static dispatch_queue_t gLogFileQueue = nil;
 static dispatch_queue_t gJSWorkQueue = nil;
 static NSUInteger gToastGen = 0;
 static BOOL gRevealSyncInFlight = NO;
+static BOOL gFlightNotifySeen = NO;
+static BOOL gRetokenSentThisFlight = NO;
+static BOOL gFallbackOpenTried = NO;
 
 static BOOL YCYIsInJSProbe(void) {
     NSNumber *flag = [NSThread currentThread].threadDictionary[@"YCYInJSProbe"];
@@ -241,7 +244,7 @@ static void YCYLog(NSString *format, ...) {
 }
 
 static NSString *YCYHexString(NSData *data) {
-    if (!data || data.length == 0) return @"<empty>";
+    if (!data || data.length == 0) return @"&lt;empty&gt;";
     const unsigned char *bytes = data.bytes;
     NSMutableString *result = [NSMutableString string];
     for (NSUInteger i = 0; i < data.length; i++) {
@@ -258,12 +261,12 @@ static NSString *YCYShortHex(NSData *data) {
 }
 
 static NSString *YCYUUIDString(NSUUID *uuid) {
-    return uuid.UUIDString ?: @"<nil>";
+    return uuid.UUIDString ?: @"&lt;nil&gt;";
 }
 
 static NSString *YCYPeripheralName(CBPeripheral *peripheral) {
-    if (!peripheral) return @"<nil>";
-    return peripheral.name.length ? peripheral.name : @"<Unnamed>";
+    if (!peripheral) return @"&lt;nil&gt;";
+    return peripheral.name.length ? peripheral.name : @"&lt;Unnamed&gt;";
 }
 
 static NSString *YCYNormUUID(id uuidObj) {
@@ -493,7 +496,10 @@ static void YCYHookedNotify(id self, SEL _cmd, CBPeripheral *p, CBCharacteristic
                c.UUID.UUIDString,
                YCYHexString(c.value));
     }
-    if (c.value.length > 0) gSessionNotifySeen = YES;
+    if (c.value.length > 0) {
+        gSessionNotifySeen = YES;
+        gFlightNotifySeen = YES;
+    }
     if (YCYOrigNotify) {
         YCYOrigNotify(self, _cmd, p, c, e);
     }
@@ -1890,14 +1896,16 @@ static NSString *YCYJSBridgeScript(NSString *savedJson) {
         "for(var i=pg.length-1;i>=0;i--){var v=pg[i]&&(pg[i].$vm||pg[i]);if(v&&v.vuex_bt){vm=v;break;}}"
         "if(!vm)return 'bridge:no-vm';"
         "var msg='';"
-        "if(saved&&saved.device&&Object.keys(saved.device).length){"
+        "var hasLiveDev=(vm.vuex_bt&&vm.vuex_bt.device&&Object.keys(vm.vuex_bt.device).length>0);"
+        "if(hasLiveDev){msg+='live-dev';}"
+        "else if(saved&&saved.device&&Object.keys(saved.device).length){"
         "var vy=(vm.$u&&vm.$u.vuex)?vm.$u.vuex:null;"
         "if(vy){try{vy.call(vm.$u,'vuex_bt.device',saved.device);msg+='dev+';}catch(e){msg+='dev-';}"
-        "try{if(saved.did)vy.call(vm.$u,'vuex_bt.did',saved.did);}catch(e){}"
-        "try{if(saved.mac)vy.call(vm.$u,'vuex_bt.mac',saved.mac);}catch(e){}"
-        "try{if(saved.sid)vy.call(vm.$u,'vuex_bt.sid',saved.sid);}catch(e){}"
-        "try{if(saved.wid)vy.call(vm.$u,'vuex_bt.wid',saved.wid);}catch(e){}"
-        "try{if(saved.nid)vy.call(vm.$u,'vuex_bt.nid',saved.nid);}catch(e){}}"
+        "try{if(saved.did&&!vm.vuex_bt.did)vy.call(vm.$u,'vuex_bt.did',saved.did);}catch(e){}"
+        "try{if(saved.mac&&!vm.vuex_bt.mac)vy.call(vm.$u,'vuex_bt.mac',saved.mac);}catch(e){}"
+        "try{if(saved.sid&&!vm.vuex_bt.sid)vy.call(vm.$u,'vuex_bt.sid',saved.sid);}catch(e){}"
+        "try{if(saved.wid&&!vm.vuex_bt.wid)vy.call(vm.$u,'vuex_bt.wid',saved.wid);}catch(e){}"
+        "try{if(saved.nid&&!vm.vuex_bt.nid)vy.call(vm.$u,'vuex_bt.nid',saved.nid);}catch(e){}}"
         "else{msg+='no-$u.vuex';}"
         "}else{msg+='no-saved';}"
         "return 'bridge:'+msg+'|'+JSON.stringify(vm.vuex_bt);"
@@ -2146,7 +2154,7 @@ static BOOL YCYTryJSBridge(void) {
             YCYLog(@"JS bridge result=%@", s);
             NSRange bar = [s rangeOfString:@"|"];
             if ([s hasPrefix:@"bridge:"] && bar.location != NSNotFound) {
-                if ([s rangeOfString:@"dev+"].location != NSNotFound) gBtRestored = YES;
+                if ([s rangeOfString:@"dev+"].location != NSNotFound || [s rangeOfString:@"live-dev"].location != NSNotFound) gBtRestored = YES;
                 NSString *json = [s substringFromIndex:bar.location + 1];
                 if (json.length > 10) {
                     [ud setObject:json forKey:kYCYBtStateKey];
@@ -2993,7 +3001,9 @@ static void YCYPollUnlockAfterReconnect(int attempts, BOOL tryJS) {
     BOOL isReady = (ready.state == CBPeripheralStateConnected);
     NSUInteger svcCount = ready.services.count;
     BOOL charsReady = YCYHasRequiredBLELayout(ready);
-    BOOL handshakeOk = gSessionNotifySeen && gSessionHandshakeWrite;
+    BOOL handshakeOk = gRetokenSentThisFlight
+        ? gFlightNotifySeen
+        : (gSessionNotifySeen && gSessionHandshakeWrite);
 
     YCYLog(@"重连轮询 #%d ready=%@ state=%ld chars=%d svcs=%lu discovered=%lu sawChars=%d didSvcs=%d notify=%d hsWrite=%d hello=%lu da=%d seeded=%d lastApp=%@",
            attempts,
@@ -3032,10 +3042,25 @@ static void YCYPollUnlockAfterReconnect(int attempts, BOOL tryJS) {
             gDidJSOpenThisFlight = YES;
             gUnlockedOK = YES;
             YCYLog(@"已观察到 token 交换完成，App 应已自动开锁");
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{ YCYFinishUnlockFlight(); });
+            return;
+        }
+        // 已连接状态下若 _ble_do("token") 2 秒内未收到锁的 NOTIFY（例如锁已持有有效 token），兜底直调 _ble_do("open")
+        if (gRetokenSentThisFlight && !gFlightNotifySeen && !gFallbackOpenTried && attempts >= 2) {
+            gFallbackOpenTried = YES;
+            YCYLog(@"retoken 未收到新 NOTIFY，兜底直接调用 _ble_do(open)");
+            if (YCYTryJSOpen()) {
+                gDidJSOpenThisFlight = YES;
+                gUnlockedOK = YES;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{ YCYFinishUnlockFlight(); });
+                return;
+            }
         }
     }
+
+    if (!gUnlockInFlight) return;
 
     if (attempts < 20) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
@@ -3077,6 +3102,9 @@ static void YCYTryUnlockWithBurst(NSArray *burst, BOOL tryJS) {
     gUnlockInFlight = YES;
     gDidJSOpenThisFlight = NO;
     gDidPostConnect = NO;
+    gFlightNotifySeen = NO;
+    gRetokenSentThisFlight = NO;
+    gFallbackOpenTried = NO;
     YCYSetButtonBusy(YES);
 
     // 桥接：回填上次抓到的密钥（若有），并把当前 vuex_bt 抓下来持久化。
@@ -3098,8 +3126,10 @@ static void YCYTryUnlockWithBurst(NSArray *burst, BOOL tryJS) {
     // 这样连点多次都是各自完整开一次，不需要退出 App 重进。
     if (appConnected && tryJS) {
         YCYLog(@"已连接：单次开锁路径（do_scene + _ble_do(token)）");
-        YCYEnsureColdStartStack();
-        YCYTryJSRetoken();
+        // 已连接时不再重复调 openBluetoothAdapter，避免重置底层 BLE 回调，仅补充 deviceDict 映射
+        YCYSeedDeviceMaps(ready);
+        gDidPostConnect = YES;
+        gRetokenSentThisFlight = YCYTryJSRetoken();
         YCYShowToast(@"正在开锁…");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
@@ -3660,7 +3690,7 @@ static void YCYScheduleFloatingButton(void) {
 
 %hook CBCentralManager
 
-- (instancetype)initWithDelegate:(id<CBCentralManagerDelegate>)delegate
+- (instancetype)initWithDelegate:(id&lt;CBCentralManagerDelegate&gt;)delegate
                            queue:(dispatch_queue_t)queue
                          options:(NSDictionary *)options {
     CBCentralManager *obj = %orig;
@@ -3734,13 +3764,13 @@ static void YCYScheduleFloatingButton(void) {
 
 %hook CBPeripheral
 
-- (void)setDelegate:(id<CBPeripheralDelegate>)delegate {
+- (void)setDelegate:(id&lt;CBPeripheralDelegate&gt;)delegate {
     YCYRememberPeripheral(self);
     if (delegate) YCYRememberDCBLE(delegate);
     if (monitorEnabled) {
         YCYLog(@"%@ setDelegate class=%@",
                YCYPeripheralName(self),
-               delegate ? NSStringFromClass([delegate class]) : @"<nil>");
+               delegate ? NSStringFromClass([delegate class]) : @"&lt;nil&gt;");
     }
     %orig;
 }
