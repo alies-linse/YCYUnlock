@@ -39,7 +39,8 @@ static NSString * const kYCYHelloKey = @"YCYUnlock.helloHex";
 static NSString * const kYCYHelloCharKey = @"YCYUnlock.helloChar";
 static NSString * const kYCYBtStateKey = @"YCYUnlock.btState";
 static NSString * const kYCYFalunOnKey = @"YCYUnlock.falun.on";
-static NSString * const kYCYVersion = @"2.2.0";
+static NSString * const kYCYKapOnKey = @"YCYUnlock.kap.on";
+static NSString * const kYCYVersion = @"2.3.0";
 
 static const NSInteger kYCYHandshakeWrites = 5;
 static const NSTimeInterval kYCYHandshakeSeconds = 8.0;
@@ -57,6 +58,7 @@ static NSLock *bleLogLock;
 
 static BOOL monitorEnabled = YES;
 static BOOL gFalunOn = NO;          // 时间法轮：指定抽到的选项
+static BOOL gKapOn = NO;            // 幸运卡牌：选之前先看结果
 static BOOL gIgnoreHookWrite = NO;
 static BOOL gUnlockInFlight = NO;
 static BOOL gCanonicalFrozen = NO;
@@ -184,6 +186,7 @@ static void YCYInitState(void) {
                                              dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
         YCYLoadRecords();
         gFalunOn = [[NSUserDefaults standardUserDefaults] boolForKey:kYCYFalunOnKey];
+        gKapOn = [[NSUserDefaults standardUserDefaults] boolForKey:kYCYKapOnKey];
         NSLog(@"[YCYUnlock] State initialized v%@ frozen=%d records=%lu",
               kYCYVersion, gCanonicalFrozen, (unsigned long)canonicalWrites.count);
     });
@@ -2264,6 +2267,323 @@ static BOOL YCYFalunPickNow(void) {
     return shown;
 }
 
+#pragma mark - 幸运卡牌（选之前先看到每张牌的结果）
+
+/*
+ * 「幸运卡牌」= /page/kap/kap?id=xxx（page/kap/kap.vue，webpack 模块 6fb1 / 模板 a7b4）。
+ *
+ * 原始逻辑：
+ *     _play()  洗牌 this.r.vips.kp.kps.sort(() => Math.random() - .5)，1 秒后 is_ok = true
+ *     _do(n)   this.kp = this.r.vips.kp.kps[n];              // 第 n 张牌的数据
+ *              ... 1 秒后 $http.post("play/kp", {...this.kp, id})
+ *
+ * 关键：每张牌的结果在发牌时就已经在客户端（r.vips.kp.kps[i] 里的 type/times/value/title），
+ * 页面只是把牌背朝上盖着，选中才翻开。所以「提前看结果」不用预测、不用改服务端，
+ * 把已有字段读出来展示即可。
+ *
+ * 本模块（tools/kap.js）：
+ *   1) 接管 _do：点任意一张牌先弹选择条「第 i 张：结果」，选哪张翻哪张；
+ *   2) 接管 _play：点「开始」1 秒后（is_ok 变 true）自动弹同一张清单，不用盲点；
+ *   3) 关闭开关即恢复原版。
+ */
+
+// @@KAP_JS_BEGIN@@
+static NSString * const kYCYJSKapInstall =
+    @"/*\n"
+    @" * YCYUnlock — 幸运卡牌「选之前先看到每张牌的结果」\n"
+    @" *\n"
+    @" * 目标页面：/page/kap/kap?id=xxx （page/kap/kap.vue，webpack 模块 6fb1，模板 a7b4）\n"
+    @" * 原始逻辑：\n"
+    @" *     _play()  洗牌：this.r.vips.kp.kps.sort(() => Math.random() - .5)\n"
+    @" *              1 秒后 is_ok = true（进入可选状态）\n"
+    @" *     _do(n)   this.kp = this.r.vips.kp.kps[n];          // 第 n 张牌的数据\n"
+    @" *              ... 1 秒后\n"
+    @" *              this.$http.post(\"play/kp\", {...this.kp, id: this.r.id})\n"
+    @" *\n"
+    @" * 关键：每张牌的「结果」在发牌时就已经在客户端了（r.vips.kp.kps[i] 里带\n"
+    @" * type / times / value / title），页面只是把牌背朝上盖着，选中才翻开。\n"
+    @" * 所以「提前看到结果」不需要预测、不需要改服务端——把 kps 里已有的字段读出来展示就行。\n"
+    @" *\n"
+    @" * 本脚本：\n"
+    @" *   1) 接管 _do：点任意一张牌 → 弹选择条，列出「第 i 张：结果」全部选项，\n"
+    @" *      选哪张就翻哪张（等价于点那张牌）；\n"
+    @" *   2) 接管 _play：点「开始」1 秒后（is_ok 变 true）自动弹出同一张清单，\n"
+    @" *      不用先盲点一次；\n"
+    @" *   3) 关掉开关就完全恢复原版。\n"
+    @" *\n"
+    @" * 返回：kap:ready / kap:defs-only（宿主还没有 setTimeout，等下次注入）\n"
+    @" */\n"
+    @"(function (g) {\n"
+    @"  try {\n"
+    @"    var K = (g.__ycy_kap = g.__ycy_kap || {});\n"
+    @"    if (typeof K.on !== 'boolean') K.on = !!K.on;\n"
+    @"    if (typeof K.patched !== 'number') K.patched = 0;\n"
+    @"\n"
+    @"    function t(vm, key, fallback) {\n"
+    @"      try {\n"
+    @"        var s = vm.$t ? vm.$t(key) : null;\n"
+    @"        return (s && s !== key) ? s : fallback;\n"
+    @"      } catch (e) { return fallback; }\n"
+    @"    }\n"
+    @"\n"
+    @"    function fmtSec(vm, sec) {\n"
+    @"      try {\n"
+    @"        if (typeof vm._times_format === 'function') return vm._times_format(sec);\n"
+    @"      } catch (e) {}\n"
+    @"      return String(sec);\n"
+    @"    }\n"
+    @"\n"
+    @"    function fmtEnd(vm, ts) {\n"
+    @"      var n = Number(ts) || 0;\n"
+    @"      if (!n) return '';\n"
+    @"      try {\n"
+    @"        var d = new Date(n * 1000);\n"
+    @"        var p = function (x) { return ('0' + x).slice(-2); };\n"
+    @"        return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) +\n"
+    @"               ' ' + p(d.getHours()) + ':' + p(d.getMinutes());\n"
+    @"      } catch (e) { return String(ts); }\n"
+    @"    }\n"
+    @"\n"
+    @"    // 一张牌 → 一行人话（字段与模板 a7b4 的渲染分支一一对应）\n"
+    @"    function cardText(vm, kp) {\n"
+    @"      if (!kp || !kp.type) return '（空牌）';\n"
+    @"      var ty = String(kp.type);\n"
+    @"      var times = Number(kp.times) || 0;\n"
+    @"      if (ty === 'add_time') {\n"
+    @"        return (times > 0 ? t(vm, 'shi-jian-zeng-jia', '时间增加')\n"
+    @"                          : t(vm, 'shi-jian-jian-shao', '时间减少')) +\n"
+    @"               ' ' + fmtSec(vm, Math.abs(times));\n"
+    @"      }\n"
+    @"      if (ty === 'rate') {\n"
+    @"        return t(vm, 'shi-jian', '时间') + ' ' + (times > 0 ? '+' : '-') + Math.abs(times);\n"
+    @"      }\n"
+    @"      if (ty === 'gt') {\n"
+    @"        var end = fmtEnd(vm, kp.time_end);\n"
+    @"        return t(vm, 'gong-tou', '攻投') + ' 每票' + (times > 0 ? '+' : '') + times +\n"
+    @"               (end ? ' 截止 ' + end : '');\n"
+    @"      }\n"
+    @"      if (ty === 'tasks') {\n"
+    @"        return t(vm, 'zi-ding-yi-ren-wu', '自定义任务') + (kp.title ? '：' + kp.title : '');\n"
+    @"      }\n"
+    @"      if (ty === 'fen1') return t(vm, 'jiang-li-ji-fen', '奖励积分') + ' +' + (kp.value != null ? kp.value : 0);\n"
+    @"      if (ty === 'fen0') return t(vm, 'kou-chu-ji-fen', '扣除积分') + ' -' + (kp.value != null ? kp.value : 0);\n"
+    @"      return ty;\n"
+    @"    }\n"
+    @"\n"
+    @"    function cards(vm) {\n"
+    @"      try {\n"
+    @"        var kps = vm && vm.r && vm.r.vips && vm.r.vips.kp && vm.r.vips.kp.kps;\n"
+    @"        return (kps && kps.length) ? kps : null;\n"
+    @"      } catch (e) { return null; }\n"
+    @"    }\n"
+    @"\n"
+    @"    function findVM() {\n"
+    @"      try {\n"
+    @"        var pg = (typeof getCurrentPages === 'function') ? getCurrentPages() : [];\n"
+    @"        for (var i = pg.length - 1; i >= 0; i--) {\n"
+    @"          var vm = pg[i] && (pg[i].$vm || pg[i]);\n"
+    @"          if (vm && cards(vm) && typeof vm._do === 'function' && vm.$http) return vm;\n"
+    @"        }\n"
+    @"      } catch (e) {}\n"
+    @"      return null;\n"
+    @"    }\n"
+    @"\n"
+    @"    // 弹出「第 1 张：xxx / 第 2 张：yyy …」；选中就把那张翻开。\n"
+    @"    function showList(vm) {\n"
+    @"      vm = vm || findVM();\n"
+    @"      if (!vm) return 'kap:no-page';\n"
+    @"      wrap(vm);\n"
+    @"      var kps = cards(vm);\n"
+    @"      if (!kps) return 'kap:no-cards';\n"
+    @"      if (vm.__ycy_kap_busy) return 'kap:busy';\n"
+    @"      var list = [];\n"
+    @"      for (var i = 0; i < kps.length; i++) {\n"
+    @"        list.push('第' + (i + 1) + '张：' + cardText(vm, kps[i]));\n"
+    @"      }\n"
+    @"      K.lastList = list.join(' / ');\n"
+    @"      try {\n"
+    @"        vm.__ycy_kap_busy = 1;\n"
+    @"        uni.showActionSheet({\n"
+    @"          itemList: list,\n"
+    @"          success: function (res) {\n"
+    @"            vm.__ycy_kap_busy = 0;\n"
+    @"            var idx = (res && typeof res.tapIndex === 'number') ? res.tapIndex : -1;\n"
+    @"            if (idx < 0) return;\n"
+    @"            K.lastPick = idx;\n"
+    @"            if (!vm.is_ok) return;                  // 还没进可选状态，只给看\n"
+    @"            var d = vm.__ycy_kap_origDo;\n"
+    @"            if (typeof d === 'function') d.call(vm, idx);\n"
+    @"          },\n"
+    @"          fail: function () { vm.__ycy_kap_busy = 0; }\n"
+    @"        });\n"
+    @"      } catch (e) { vm.__ycy_kap_busy = 0; return 'kap:sheet-err:' + e; }\n"
+    @"      return 'kap:list';\n"
+    @"    }\n"
+    @"\n"
+    @"    function waitReady(vm, tries) {\n"
+    @"      tries = tries || 0;\n"
+    @"      setTimeout(function () {\n"
+    @"        try {\n"
+    @"          if (!K.on) return;\n"
+    @"          if (vm.is_ok) { showList(vm); return; }\n"
+    @"          if (tries < 4) waitReady(vm, tries + 1);\n"
+    @"        } catch (e) {}\n"
+    @"      }, tries === 0 ? 1100 : 400);\n"
+    @"    }\n"
+    @"\n"
+    @"    function wrap(vm) {\n"
+    @"      if (!vm || vm.__ycy_kap_wrap) return vm;\n"
+    @"      var origDo = vm._do;\n"
+    @"      var origPlay = vm._play;\n"
+    @"      vm.__ycy_kap_wrap = 1;\n"
+    @"      vm.__ycy_kap_origDo = origDo;\n"
+    @"\n"
+    @"      vm._do = function (idx) {\n"
+    @"        if (!K.on) return origDo.apply(this, arguments);\n"
+    @"        try {\n"
+    @"          if (this.show_res || !this.is_ok) return origDo.apply(this, arguments);\n"
+    @"        } catch (e) { return origDo.apply(this, arguments); }\n"
+    @"        showList(this);\n"
+    @"      };\n"
+    @"\n"
+    @"      vm._play = function () {\n"
+    @"        var r = origPlay.apply(this, arguments);\n"
+    @"        if (K.on) waitReady(this);\n"
+    @"        return r;\n"
+    @"      };\n"
+    @"\n"
+    @"      K.patched = (K.patched || 0) + 1;\n"
+    @"      return vm;\n"
+    @"    }\n"
+    @"\n"
+    @"    function tick() {\n"
+    @"      if (!K.on) return;\n"
+    @"      var vm = findVM();\n"
+    @"      if (vm) wrap(vm);\n"
+    @"    }\n"
+    @"\n"
+    @"    K.find = findVM;\n"
+    @"    K.wrap = wrap;\n"
+    @"    K.tick = tick;\n"
+    @"    K.show = showList;\n"
+    @"    K.text = cardText;\n"
+    @"    K.set = function (on) {\n"
+    @"      K.on = !!on;\n"
+    @"      if (K.on) tick();\n"
+    @"      return 'kap:on=' + (K.on ? 1 : 0);\n"
+    @"    };\n"
+    @"\n"
+    @"    if (!K.watch) {\n"
+    @"      try { setInterval(K.tick, 700); K.watch = 1; } catch (e) {}\n"
+    @"    }\n"
+    @"    try { K.tick(); } catch (e) {}\n"
+    @"    return K.watch ? 'kap:ready' : 'kap:defs-only';\n"
+    @"  } catch (e) {\n"
+    @"    return 'kap:err:' + e;\n"
+    @"  }\n"
+    @"})(this)\n";
+// @@KAP_JS_END@@
+
+static NSString * const kYCYJSKapSetOnTpl =
+    @"(function(g){try{var K=g.__ycy_kap;"
+    "if(!K)return 'kap:noinst';"
+    "K.on=__ON__;if(K.on&&K.tick)K.tick();"
+    "return 'kap:on='+(K.on?1:0);"
+    "}catch(e){return 'kap:err:'+e;}})(this)";
+
+static NSString * const kYCYJSKapShow =
+    @"(function(g){try{var K=g.__ycy_kap;"
+    "if(!K)return 'kap:noinst';"
+    "return K.show();"
+    "}catch(e){return 'kap:err:'+e;}})(this)";
+
+static NSString *YCYJSKapSetOnScript(BOOL on) {
+    return [kYCYJSKapSetOnTpl stringByReplacingOccurrencesOfString:@"__ON__"
+                                                        withString:(on ? @"true" : @"false")];
+}
+
+static char kYCYKapReadyKey;
+
+static void YCYKapInstall(JSContext *ctx) {
+    if (!ctx) return;
+    if ([objc_getAssociatedObject(ctx, &kYCYKapReadyKey) boolValue]) return;
+    BOOL old = YCYIsInJSProbe();
+    YCYSetInJSProbe(YES);
+    @try {
+        JSValue *v = [ctx evaluateScript:kYCYJSKapInstall];
+        NSString *s = v.isString ? v.toString : @"?";
+        YCYLog(@"kap install=%@", s);
+        if ([s hasPrefix:@"kap:ready"]) {
+            objc_setAssociatedObject(ctx, &kYCYKapReadyKey, @YES,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [ctx evaluateScript:YCYJSKapSetOnScript(gKapOn)];
+        }
+    } @catch (NSException *ex) {
+        YCYLog(@"kap install 异常: %@", ex.reason);
+    }
+    YCYSetInJSProbe(old);
+}
+
+static void YCYKapSetOn(BOOL on) {
+    gKapOn = on;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setBool:on forKey:kYCYKapOnKey];
+    [ud synchronize];
+
+    NSArray *ctxs;
+    @synchronized (jsContexts) {
+        ctxs = [[jsContexts allObjects] copy];
+    }
+    BOOL old = YCYIsInJSProbe();
+    YCYSetInJSProbe(YES);
+    for (JSContext *ctx in ctxs) {
+        @try {
+            [ctx evaluateScript:kYCYJSKapInstall];
+            JSValue *v = [ctx evaluateScript:YCYJSKapSetOnScript(on)];
+            YCYLog(@"kap set=%@", v.isString ? v.toString : @"?");
+        } @catch (NSException *ex) {
+            YCYLog(@"kap set 异常: %@", ex.reason);
+        }
+    }
+    YCYSetInJSProbe(old);
+
+    YCYShowToast(on ? @"幸运卡牌：已开启\n开始后自动列出每张牌的结果"
+                    : @"幸运卡牌：已关闭（恢复原版盲选）");
+}
+
+static BOOL YCYKapShowNow(void) {
+    NSArray *ctxs;
+    @synchronized (jsContexts) {
+        ctxs = [[jsContexts allObjects] copy];
+    }
+    if (ctxs.count == 0) {
+        YCYShowToast(@"没有 JSContext\n请先打开「幸运卡牌」页");
+        return NO;
+    }
+    BOOL shown = NO;
+    BOOL old = YCYIsInJSProbe();
+    YCYSetInJSProbe(YES);
+    for (JSContext *ctx in ctxs) {
+        @try {
+            if (!gKapOn) {
+                gKapOn = YES;
+                [[NSUserDefaults standardUserDefaults] setBool:YES forKey:kYCYKapOnKey];
+                [ctx evaluateScript:kYCYJSKapInstall];
+                [ctx evaluateScript:YCYJSKapSetOnScript(YES)];
+            }
+            JSValue *v = [ctx evaluateScript:kYCYJSKapShow];
+            NSString *s = v.isString ? v.toString : @"nil";
+            YCYLog(@"kap show=%@", s);
+            if ([s isEqualToString:@"kap:list"]) shown = YES;
+        } @catch (NSException *ex) {
+            YCYLog(@"kap show 异常: %@", ex.reason);
+        }
+    }
+    YCYSetInJSProbe(old);
+    if (!shown) YCYShowToast(@"没读到牌\n请先在卡牌页点「开始」");
+    return shown;
+}
+
 static void YCYInstallJSTrap(JSContext *ctx) {
     if (!ctx) return;
     YCYInitState();
@@ -2282,6 +2602,7 @@ static void YCYInstallJSTrap(JSContext *ctx) {
         // （先有 JSContext，后有 setInterval/getCurrentPages），所以每次 eval 都再试一次
         // 法轮补丁；就绪之后 YCYFalunInstall 会直接返回，不产生额外开销。
         YCYFalunInstall(ctx);
+        YCYKapInstall(ctx);
         return;
     }
     @synchronized (jsContexts) {
@@ -2296,6 +2617,7 @@ static void YCYInstallJSTrap(JSContext *ctx) {
         YCYLog(@"JS trap 异常: %@", ex.reason);
     }
     YCYFalunInstall(ctx);          // 时间法轮补丁（自带 try/catch，注入失败不影响开锁链路）
+    YCYKapInstall(ctx);            // 幸运卡牌补丁
     YCYSetInJSProbe(old);
 }
 
@@ -3772,6 +4094,20 @@ static void YCYShowMenu(UIButton *sender) {
                                             handler:^(UIAlertAction *a) {
                                                 (void)a;
                                                 YCYFalunPickNow();
+                                            }]];
+    [menu addAction:[UIAlertAction actionWithTitle:(gKapOn
+                                                    ? @"幸运卡牌：先看结果（已开启）"
+                                                    : @"幸运卡牌：先看结果（关闭）")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+                                                (void)a;
+                                                YCYKapSetOn(!gKapOn);
+                                            }]];
+    [menu addAction:[UIAlertAction actionWithTitle:@"幸运卡牌：看全部结果"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+                                                (void)a;
+                                                YCYKapShowNow();
                                             }]];
     [menu addAction:[UIAlertAction actionWithTitle:@"查看已记录指令"
                                               style:UIAlertActionStyleDefault
