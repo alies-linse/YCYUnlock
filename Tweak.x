@@ -3055,6 +3055,7 @@ static void YCYInstallJSTrap(JSContext *ctx) {
         YCYFalunInstall(ctx);
         YCYKapInstall(ctx);
         YCYDiceInstall(ctx);
+        YCYHisInstall(ctx);
         return;
     }
     @synchronized (jsContexts) {
@@ -3071,6 +3072,7 @@ static void YCYInstallJSTrap(JSContext *ctx) {
     YCYFalunInstall(ctx);          // 时间法轮补丁（自带 try/catch，注入失败不影响开锁链路）
     YCYKapInstall(ctx);            // 幸运卡牌补丁
     YCYDiceInstall(ctx);           // 趣味骰子补丁
+    YCYHisInstall(ctx);            // 历史记录反隐藏（hide_his）
     YCYSetInJSProbe(old);
 }
 
@@ -4569,6 +4571,20 @@ static void YCYShowMenu(UIButton *sender) {
                                             handler:^(UIAlertAction *a) {
                                                 (void)a;
                                                 YCYDiceSetOn(!gDiceOn);
+                                            }]];
+    [menu addAction:[UIAlertAction actionWithTitle:(gHisOn
+                                                    ? @"历史记录：取消隐藏（已开启）"
+                                                    : @"历史记录：取消隐藏（关闭）")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+                                                (void)a;
+                                                YCYHisSetOn(!gHisOn);
+                                            }]];
+    [menu addAction:[UIAlertAction actionWithTitle:@"历史记录：直接打开"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+                                                (void)a;
+                                                YCYHisOpenNow();
                                             }]];
     [menu addAction:[UIAlertAction actionWithTitle:@"查看已记录指令"
                                               style:UIAlertActionStyleDefault
