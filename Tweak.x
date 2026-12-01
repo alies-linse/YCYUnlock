@@ -244,7 +244,7 @@ static void YCYLog(NSString *format, ...) {
 }
 
 static NSString *YCYHexString(NSData *data) {
-    if (!data || data.length == 0) return @"&lt;empty&gt;";
+    if (!data || data.length == 0) return @"<empty>";
     const unsigned char *bytes = data.bytes;
     NSMutableString *result = [NSMutableString string];
     for (NSUInteger i = 0; i < data.length; i++) {
@@ -261,12 +261,12 @@ static NSString *YCYShortHex(NSData *data) {
 }
 
 static NSString *YCYUUIDString(NSUUID *uuid) {
-    return uuid.UUIDString ?: @"&lt;nil&gt;";
+    return uuid.UUIDString ?: @"<nil>";
 }
 
 static NSString *YCYPeripheralName(CBPeripheral *peripheral) {
-    if (!peripheral) return @"&lt;nil&gt;";
-    return peripheral.name.length ? peripheral.name : @"&lt;Unnamed&gt;";
+    if (!peripheral) return @"<nil>";
+    return peripheral.name.length ? peripheral.name : @"<Unnamed>";
 }
 
 static NSString *YCYNormUUID(id uuidObj) {
@@ -3690,7 +3690,7 @@ static void YCYScheduleFloatingButton(void) {
 
 %hook CBCentralManager
 
-- (instancetype)initWithDelegate:(id&lt;CBCentralManagerDelegate&gt;)delegate
+- (instancetype)initWithDelegate:(id<CBCentralManagerDelegate>)delegate
                            queue:(dispatch_queue_t)queue
                          options:(NSDictionary *)options {
     CBCentralManager *obj = %orig;
@@ -3764,13 +3764,13 @@ static void YCYScheduleFloatingButton(void) {
 
 %hook CBPeripheral
 
-- (void)setDelegate:(id&lt;CBPeripheralDelegate&gt;)delegate {
+- (void)setDelegate:(id<CBPeripheralDelegate>)delegate {
     YCYRememberPeripheral(self);
     if (delegate) YCYRememberDCBLE(delegate);
     if (monitorEnabled) {
         YCYLog(@"%@ setDelegate class=%@",
                YCYPeripheralName(self),
-               delegate ? NSStringFromClass([delegate class]) : @"&lt;nil&gt;");
+               delegate ? NSStringFromClass([delegate class]) : @"<nil>");
     }
     %orig;
 }
