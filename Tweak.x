@@ -41,7 +41,8 @@ static NSString * const kYCYBtStateKey = @"YCYUnlock.btState";
 static NSString * const kYCYFalunOnKey = @"YCYUnlock.falun.on";
 static NSString * const kYCYKapOnKey = @"YCYUnlock.kap.on";
 static NSString * const kYCYDiceOnKey = @"YCYUnlock.dice.on";
-static NSString * const kYCYVersion = @"2.4.0";
+static NSString * const kYCYHisOnKey = @"YCYUnlock.his.on";
+static NSString * const kYCYVersion = @"2.5.0";
 
 static const NSInteger kYCYHandshakeWrites = 5;
 static const NSTimeInterval kYCYHandshakeSeconds = 8.0;
@@ -61,6 +62,7 @@ static BOOL monitorEnabled = YES;
 static BOOL gFalunOn = NO;          // 时间法轮：指定抽到的选项
 static BOOL gKapOn = NO;            // 幸运卡牌：选之前先看结果
 static BOOL gDiceOn = NO;           // 趣味骰子：必赢
+static BOOL gHisOn = NO;            // 历史记录：被隐藏也可见/可打开
 static BOOL gIgnoreHookWrite = NO;
 static BOOL gUnlockInFlight = NO;
 static BOOL gCanonicalFrozen = NO;
@@ -190,6 +192,7 @@ static void YCYInitState(void) {
         gFalunOn = [[NSUserDefaults standardUserDefaults] boolForKey:kYCYFalunOnKey];
         gKapOn = [[NSUserDefaults standardUserDefaults] boolForKey:kYCYKapOnKey];
         gDiceOn = [[NSUserDefaults standardUserDefaults] boolForKey:kYCYDiceOnKey];
+        gHisOn = [[NSUserDefaults standardUserDefaults] boolForKey:kYCYHisOnKey];
         NSLog(@"[YCYUnlock] State initialized v%@ frozen=%d records=%lu",
               kYCYVersion, gCanonicalFrozen, (unsigned long)canonicalWrites.count);
     });
@@ -2778,6 +2781,258 @@ static void YCYDiceSetOn(BOOL on) {
 
     YCYShowToast(on ? @"趣味骰子：已开启\n每把都是你赢（小役 6 点时打平）"
                     : @"趣味骰子：已关闭（恢复原版随机）");
+}
+
+#pragma mark - 历史记录（被隐藏也可见 / 可打开）
+
+/*
+ * 控方在游戏设置里打开「隐藏历史记录」后，play 记录上只是多了 hide_his = 1，
+ * App 靠两道渲染闸门把入口藏起来（服务端并不会因此不给数据）：
+ *
+ *   page/play 模板 112a：
+ *       !(r.hide_his && r.uid == vuex_user.id) && r.device_id ? <历史记录按钮> : 不渲染
+ *   头部模板 6620：
+ *       !r.hide_his ? <历史记录按钮> : 不渲染
+ *
+ *   两个按钮都跳 /page/play_record/play_record?id=<r.id>&did=<r.device_id>，
+ *   历史页自己（模块 3b08）只有 play_record/list + play/show，不校验 hide_his。
+ *
+ * 所以本模块（tools/his.js）：
+ *   1) 每 700ms 把页面数据里记录对象的 hide_his 抹成 0 —— 按钮重新出现（幂等，只写非 0）；
+ *   2) 另外给一个「直接打开」入口：不依赖那个按钮，按当前记录拼 URL 用 uni.navigateTo 跳历史页。
+ */
+
+// @@HIS_JS_BEGIN@@
+static NSString * const kYCYJSHisInstall =
+    @"/*\n"
+    @" * YCYUnlock — 被隐藏的「历史记录」仍然可见 / 可打开\n"
+    @" *\n"
+    @" * 控方在游戏设置里打开「隐藏历史记录」（play 记录的 hide_his = 1）之后，\n"
+    @" * App 只是在渲染时把这个入口藏起来，服务端并不会因此不给数据：\n"
+    @" *\n"
+    @" *   page/play/play（模板 112a）：\n"
+    @" *       !(r.hide_his && r.uid == vuex_user.id) && r.device_id\n"
+    @" *         ? <div @click=\"_to_url('/page/play_record/play_record?id='+r.id+'&did='+r.device_id)\">历史记录</div>\n"
+    @" *         : 不渲染\n"
+    @" *\n"
+    @" *   page/play/… 头部（模板 6620）：\n"
+    @" *       !r.hide_his ? <div @click=\"_to_url('/page/play_record/play_record?id='+r.id+'&did='+r.device_id)\">历史记录</div>\n"
+    @" *                    : 不渲染\n"
+    @" *\n"
+    @" * 历史页本身（模块 3b08）只是 `play_record/list` + `play/show`，不校验 hide_his。\n"
+    @" *\n"
+    @" * 所以本补丁做两件事：\n"
+    @" *   1) 每 700ms 扫一次页面数据，把记录对象上的 hide_his 抹成 0 —— 按钮就重新出现了；\n"
+    @" *   2) 就算按钮被别的地方藏住，也能从悬浮窗菜单直接跳转历史页（不走按钮）。\n"
+    @" *\n"
+    @" * 返回：his:ready / his:defs-only（宿主还没 setInterval，等下次注入）\n"
+    @" */\n"
+    @"(function (g) {\n"
+    @"  try {\n"
+    @"    var H = (g.__ycy_his = g.__ycy_his || {});\n"
+    @"    if (typeof H.on !== 'boolean') H.on = !!H.on;\n"
+    @"    if (typeof H.fixed !== 'number') H.fixed = 0;\n"
+    @"\n"
+    @"    function pages() {\n"
+    @"      try {\n"
+    @"        return (typeof getCurrentPages === 'function') ? getCurrentPages() : [];\n"
+    @"      } catch (e) { return []; }\n"
+    @"    }\n"
+    @"\n"
+    @"    function vmOf(p) { return p && (p.$vm || p); }\n"
+    @"\n"
+    @"    // 只动已经存在的字段（服务端没下发 hide_his 的记录不碰）\n"
+    @"    function unhide(o) {\n"
+    @"      if (!o || typeof o !== 'object') return 0;\n"
+    @"      try {\n"
+    @"        if (o.hide_his) { o.hide_his = 0; return 1; }\n"
+    @"      } catch (e) {}\n"
+    @"      return 0;\n"
+    @"    }\n"
+    @"\n"
+    @"    function sweepVM(vm) {\n"
+    @"      if (!vm) return 0;\n"
+    @"      var cands = [];\n"
+    @"      var single = ['r', 'item', 'info', 'play', 'record', 'row', 'data'];\n"
+    @"      var i;\n"
+    @"      for (i = 0; i < single.length; i++) {\n"
+    @"        try { if (vm[single[i]] && typeof vm[single[i]] === 'object') cands.push(vm[single[i]]); } catch (e) {}\n"
+    @"      }\n"
+    @"      var lists = ['datas', 'list', 'rows', 'records'];\n"
+    @"      for (i = 0; i < lists.length; i++) {\n"
+    @"        try {\n"
+    @"          var d = vm[lists[i]];\n"
+    @"          if (d && d.data && d.data.length) cands = cands.concat(d.data);\n"
+    @"          if (d && d.length) cands = cands.concat(d);\n"
+    @"        } catch (e) {}\n"
+    @"      }\n"
+    @"      var n = 0;\n"
+    @"      for (i = 0; i < cands.length && i < 300; i++) {\n"
+    @"        n += unhide(cands[i]);\n"
+    @"        try { if (cands[i] && cands[i].play) n += unhide(cands[i].play); } catch (e) {}\n"
+    @"      }\n"
+    @"      return n;\n"
+    @"    }\n"
+    @"\n"
+    @"    function sweepAll() {\n"
+    @"      var pg = pages(), n = 0;\n"
+    @"      for (var i = 0; i < pg.length; i++) n += sweepVM(vmOf(pg[i]));\n"
+    @"      if (n) H.fixed += n;\n"
+    @"      return n;\n"
+    @"    }\n"
+    @"\n"
+    @"    // 直接跳到历史页：不依赖被藏起来的那个按钮。\n"
+    @"    // id / did 取自当前页的记录对象，退化时用 vuex_bt.did / vuex_lock_info。\n"
+    @"    function openNow() {\n"
+    @"      var pg = pages();\n"
+    @"      for (var i = pg.length - 1; i >= 0; i--) {\n"
+    @"        var vm = vmOf(pg[i]);\n"
+    @"        if (!vm) continue;\n"
+    @"        var rec = null;\n"
+    @"        try {\n"
+    @"          rec = vm.r || vm.info || vm.play || vm.record ||\n"
+    @"                (vm.datas && vm.datas.data && vm.datas.data[0]) || null;\n"
+    @"        } catch (e) {}\n"
+    @"        if (!rec) continue;\n"
+    @"        var id = (rec.id != null) ? rec.id : rec.play_id;\n"
+    @"        if (id == null) continue;\n"
+    @"        var did = rec.device_id || rec.did ||\n"
+    @"                  (vm.vuex_bt && vm.vuex_bt.did) ||\n"
+    @"                  (vm.vuex_lock_info && vm.vuex_lock_info.device_id) ||\n"
+    @"                  (vm.vuex_lock_info && vm.vuex_lock_info.did);\n"
+    @"        if (!did) return 'his:no-did';\n"
+    @"        try {\n"
+    @"          uni.navigateTo({ url: '/page/play_record/play_record?id=' + id + '&did=' + did });\n"
+    @"        } catch (e) { return 'his:nav-err:' + e; }\n"
+    @"        H.last = { id: id, did: did };\n"
+    @"        return 'his:open';\n"
+    @"      }\n"
+    @"      return 'his:no-page';\n"
+    @"    }\n"
+    @"\n"
+    @"    function tick() {\n"
+    @"      if (!H.on) return;\n"
+    @"      try { sweepAll(); } catch (e) {}\n"
+    @"    }\n"
+    @"\n"
+    @"    H.sweep = function () { return H.on ? sweepAll() : 0; };\n"
+    @"    H.open = openNow;\n"
+    @"    H.tick = tick;\n"
+    @"    H.set = function (on) {\n"
+    @"      H.on = !!on;\n"
+    @"      if (H.on) { try { sweepAll(); } catch (e) {} }\n"
+    @"      return 'his:on=' + (H.on ? 1 : 0);\n"
+    @"    };\n"
+    @"\n"
+    @"    if (!H.watch) {\n"
+    @"      try { setInterval(H.tick, 700); H.watch = 1; } catch (e) {}\n"
+    @"    }\n"
+    @"    try { H.tick(); } catch (e) {}\n"
+    @"    return H.watch ? 'his:ready' : 'his:defs-only';\n"
+    @"  } catch (e) {\n"
+    @"    return 'his:err:' + e;\n"
+    @"  }\n"
+    @"})(this)\n";
+// @@HIS_JS_END@@
+
+static NSString * const kYCYJSHisSetOnTpl =
+    @"(function(g){try{var H=g.__ycy_his;"
+    "if(!H)return 'his:noinst';"
+    "H.on=__ON__;if(H.on&&H.tick)H.tick();"
+    "return 'his:on='+(H.on?1:0);"
+    "}catch(e){return 'his:err:'+e;}})(this)";
+
+static NSString * const kYCYJSHisOpen =
+    @"(function(g){try{var H=g.__ycy_his;"
+    "if(!H)return 'his:noinst';"
+    "return H.open();"
+    "}catch(e){return 'his:err:'+e;}})(this)";
+
+static NSString *YCYJSHisSetOnScript(BOOL on) {
+    return [kYCYJSHisSetOnTpl stringByReplacingOccurrencesOfString:@"__ON__"
+                                                        withString:(on ? @"true" : @"false")];
+}
+
+static char kYCYHisReadyKey;
+
+static void YCYHisInstall(JSContext *ctx) {
+    if (!ctx) return;
+    if ([objc_getAssociatedObject(ctx, &kYCYHisReadyKey) boolValue]) return;
+    BOOL old = YCYIsInJSProbe();
+    YCYSetInJSProbe(YES);
+    @try {
+        JSValue *v = [ctx evaluateScript:kYCYJSHisInstall];
+        NSString *s = v.isString ? v.toString : @"?";
+        YCYLog(@"his install=%@", s);
+        if ([s hasPrefix:@"his:ready"]) {
+            objc_setAssociatedObject(ctx, &kYCYHisReadyKey, @YES,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [ctx evaluateScript:YCYJSHisSetOnScript(gHisOn)];
+        }
+    } @catch (NSException *ex) {
+        YCYLog(@"his install 异常: %@", ex.reason);
+    }
+    YCYSetInJSProbe(old);
+}
+
+static void YCYHisSetOn(BOOL on) {
+    gHisOn = on;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setBool:on forKey:kYCYHisOnKey];
+    [ud synchronize];
+
+    NSArray *ctxs;
+    @synchronized (jsContexts) {
+        ctxs = [[jsContexts allObjects] copy];
+    }
+    BOOL old = YCYIsInJSProbe();
+    YCYSetInJSProbe(YES);
+    for (JSContext *ctx in ctxs) {
+        @try {
+            [ctx evaluateScript:kYCYJSHisInstall];
+            JSValue *v = [ctx evaluateScript:YCYJSHisSetOnScript(on)];
+            YCYLog(@"his set=%@", v.isString ? v.toString : @"?");
+        } @catch (NSException *ex) {
+            YCYLog(@"his set 异常: %@", ex.reason);
+        }
+    }
+    YCYSetInJSProbe(old);
+
+    YCYShowToast(on ? @"历史记录：已取消隐藏\n入口会重新出现在游戏页"
+                    : @"历史记录：恢复原样（按控方设置隐藏）");
+}
+
+static BOOL YCYHisOpenNow(void) {
+    NSArray *ctxs;
+    @synchronized (jsContexts) {
+        ctxs = [[jsContexts allObjects] copy];
+    }
+    if (ctxs.count == 0) {
+        YCYShowToast(@"没有 JSContext\n请先打开游戏页");
+        return NO;
+    }
+    BOOL opened = NO;
+    BOOL old = YCYIsInJSProbe();
+    YCYSetInJSProbe(YES);
+    for (JSContext *ctx in ctxs) {
+        @try {
+            if (!gHisOn) {                                  // 顺手把开关打开
+                gHisOn = YES;
+                [[NSUserDefaults standardUserDefaults] setBool:YES forKey:kYCYHisOnKey];
+                [ctx evaluateScript:kYCYJSHisInstall];
+                [ctx evaluateScript:YCYJSHisSetOnScript(YES)];
+            }
+            JSValue *v = [ctx evaluateScript:kYCYJSHisOpen];
+            NSString *s = v.isString ? v.toString : @"nil";
+            YCYLog(@"his open=%@", s);
+            if ([s isEqualToString:@"his:open"]) opened = YES;
+        } @catch (NSException *ex) {
+            YCYLog(@"his open 异常: %@", ex.reason);
+        }
+    }
+    YCYSetInJSProbe(old);
+    if (!opened) YCYShowToast(@"没拿到记录 id / device_id\n请先打开一次游戏页");
+    return opened;
 }
 
 static void YCYInstallJSTrap(JSContext *ctx) {
